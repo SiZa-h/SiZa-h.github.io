@@ -76,6 +76,34 @@ const LOOKUP_SOURCE_META = {
   }
 };
 
+const EXTERNAL_LOOKUP_SITES = [
+  {
+    label: 'Google',
+    mark: 'G',
+    url: word => `https://www.google.com/search?q=${encodeURIComponent(`define ${word} meaning`)}`
+  },
+  {
+    label: 'Oxford',
+    mark: 'O',
+    url: word => `https://www.oxfordlearnersdictionaries.com/definition/english/${encodeURIComponent(word)}`
+  },
+  {
+    label: '微软 Bing',
+    mark: 'B',
+    url: word => `https://cn.bing.com/dict/search?q=${encodeURIComponent(word)}`
+  },
+  {
+    label: 'Wikipedia',
+    mark: 'W',
+    url: word => `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(word)}&ns0=1`
+  },
+  {
+    label: 'Wiktionary',
+    mark: 'Wk',
+    url: word => `https://en.wiktionary.org/wiki/${encodeURIComponent(word)}#English`
+  }
+];
+
 const state = {
   texts: loadJSON(STORAGE_KEYS.texts, []),
   activeId: loadStoredValue(STORAGE_KEYS.active),
@@ -88,6 +116,9 @@ const state = {
   activeSessionType: null,
   view: 'dashboard',
   analysisTab: 'words',
+  readerFontSize: 19,
+  readerTranslationsVisible: true,
+  readerSelectedWord: null,
   importContext: null,
   importBusy: false,
   importFile: null,
@@ -117,6 +148,13 @@ const runtime = {
   dictionarySaveTimer: null,
   sessionSaveTimer: null,
   analysisSaveTimer: null,
+  readerTranslationObserver: null,
+  readerTranslationQueue: [],
+  readerTranslationActive: 0,
+  readerTranslationInFlight: new Set(),
+  readerTranslationTextByKey: new Map(),
+  readerStructures: new Map(),
+  sentenceTranslationInFlight: new Map(),
   storageWarningShown: false,
   pdfModule: null,
   scriptLoads: new Map(),
@@ -124,6 +162,7 @@ const runtime = {
   dictionaryRenderedTextIds: new Set(),
   dictionaryDetailsRenderedTextIds: new Set(),
   autoRecoveryTimers: new Set(),
+  readerPanelSignature: '',
   suppressPersistence: false
 };
 
@@ -150,6 +189,8 @@ if (!state.sessions || typeof state.sessions !== 'object' || Array.isArray(state
 if (!state.analysisSnapshots || typeof state.analysisSnapshots !== 'object' || Array.isArray(state.analysisSnapshots)) {
   state.analysisSnapshots = {};
 }
+
+
 
 Object.keys(state.dictionary).forEach(word => {
   const entry = state.dictionary[word];
@@ -214,6 +255,7 @@ Object.keys(state.analysisSnapshots).forEach(textId => {
     delete state.analysisSnapshots[textId];
   }
 });
+
 Object.keys(state.sessions).forEach(textId => {
   if (!validTextIds.has(textId)) {
     delete state.sessions[textId];
@@ -602,6 +644,12 @@ function speakText(text, rate = 0.92) {
   window.speechSynthesis.speak(utterance);
 }
 
+function stopSpeech() {
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
 function playWord(word) {
   const entry = state.dictionary[word];
   if (entry?.audio) {
@@ -686,6 +734,7 @@ function setActiveText(id) {
   state.activeId = id;
   state.activeSessionType = null;
   state.analysisTab = 'words';
+  state.readerSelectedWord = null;
   saveActiveText();
 }
 
@@ -1381,6 +1430,26 @@ function getConfirmationText(entry) {
   return '正在通过多个词典来源核验，必要时会自动进行二重确认。';
 }
 
+function renderExternalLookupLinks(word, uncertain = false) {
+  return `
+    <div class="external-lookup ${uncertain ? 'is-uncertain' : ''}">
+      <div class="external-lookup-head">
+        <span class="external-lookup-title">${icon('globe')}外部查证</span>
+        <small>${uncertain ? '内置结果尚未完全确定，可直接联网继续核对。' : '需要更多用法与例句时，可继续查看。'}均在新标签页打开。</small>
+      </div>
+      <div class="external-lookup-links">
+        ${EXTERNAL_LOOKUP_SITES.map(site => `
+          <a class="external-lookup-link" href="${encodeForAttribute(site.url(word))}" target="_blank" rel="noopener noreferrer" title="在 ${encodeForAttribute(site.label)} 中查询 ${encodeForAttribute(word)}">
+            <span class="external-lookup-mark">${escapeHTML(site.mark)}</span>
+            <span>${escapeHTML(site.label)}</span>
+            ${icon('external')}
+          </a>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
 async function fetchDictionaryEntry(word) {
   const response = await fetchWithTimeout(`${DICTIONARY_ENDPOINT}${encodeURIComponent(word)}`, {}, 13000);
   if (response.status === 404) {
@@ -1641,16 +1710,27 @@ async function translateSentence(text) {
   if (state.sentenceTranslations[key]) {
     return state.sentenceTranslations[key];
   }
-  const chunks = splitTextForTranslation(text);
-  const translatedChunks = [];
-  for (const chunk of chunks) {
-    const translated = await requestMyMemory(chunk, 'en|zh-CN', 18000);
-    translatedChunks.push(translated);
+  if (runtime.sentenceTranslationInFlight.has(key)) {
+    return runtime.sentenceTranslationInFlight.get(key);
   }
-  const result = translatedChunks.join(' ');
-  state.sentenceTranslations[key] = result;
-  saveSentenceCache();
-  return result;
+  const promise = (async () => {
+    const chunks = splitTextForTranslation(text);
+    const translatedChunks = [];
+    for (const chunk of chunks) {
+      const translated = await requestMyMemory(chunk, 'en|zh-CN', 18000);
+      translatedChunks.push(translated);
+    }
+    const result = translatedChunks.join(' ');
+    state.sentenceTranslations[key] = result;
+    saveSentenceCache();
+    return result;
+  })();
+  runtime.sentenceTranslationInFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    runtime.sentenceTranslationInFlight.delete(key);
+  }
 }
 
 function enqueueLookup(word, type) {
@@ -1993,6 +2073,16 @@ function retryWordLookup(word) {
   runtime.dictionaryRenderedTextIds.delete(state.activeId);
   runtime.dictionaryDetailsRenderedTextIds.delete(state.activeId);
   const current = state.dictionary[word];
+  const hasSourceError = current && AUTHORITATIVE_LOOKUP_SOURCES.some(source => getSourceCheck(current, source) === 'error');
+  if (current && current.status === 'ok' && hasSourceError) {
+    delete state.dictionary[word];
+    scheduleDictionarySave();
+    enqueueLookup(word, 'zh');
+    enqueueLookup(word, 'dict');
+    scheduleLookupRefresh();
+    showToast(`正在重新核验 “${word}” 的多源结果。`);
+    return;
+  }
   if (current && current.status === 'ok') {
     if (!current.zh) {
       delete current.zhStatus;
@@ -2054,6 +2144,10 @@ function retryFailedLookups() {
 function scheduleLookupRefresh() {
   updateDictionaryIndicators();
   updateAnalysisDictionaryUI();
+  if (state.view === 'reader') {
+    updateReaderWordPanel();
+    return;
+  }
   const analysis = getActiveAnalysis();
   if (!analysis) {
     return;
@@ -2207,6 +2301,7 @@ function renderApp(options = {}) {
 function updateShellMetadata() {
   const viewLabels = {
     dashboard: ['学习台', state.activeId ? '你的精读工作台' : '从一篇英文开始'],
+    reader: ['阅读器', state.activeId ? '双语阅读 · 句子音频' : '导入后开始阅读'],
     analysis: ['文本解析', state.activeId ? '词汇 · 句子 · 搭配' : '导入后可查看解析'],
     tests: ['训练场', state.activeId ? '三种训练模式' : '导入后开始训练'],
     session: ['训练场', MODE_META[state.activeSessionType]?.title || '正在训练']
@@ -2265,6 +2360,9 @@ function renderCurrentView() {
   if (!root) {
     return;
   }
+  if (state.view !== 'reader') {
+    disconnectReaderTranslationObserver();
+  }
   const activeText = getActiveText();
   if (!activeText) {
     if (state.view === 'dashboard') {
@@ -2276,6 +2374,12 @@ function renderCurrentView() {
   }
   if (state.view === 'dashboard') {
     root.innerHTML = renderDashboard(activeText);
+  } else if (state.view === 'reader') {
+    root.innerHTML = renderReaderView(activeText);
+    window.requestAnimationFrame(() => {
+      updateReaderProgress();
+      initReaderTranslations(activeText);
+    });
   } else if (state.view === 'analysis') {
     root.innerHTML = renderAnalysisView(activeText);
   } else if (state.view === 'tests') {
@@ -2349,24 +2453,512 @@ function renderWelcomeView() {
 function renderNoTextView(view) {
   const copy = view === 'tests'
     ? ['训练场', '先有一篇原文，才有值得记住的词。', '导入英文后，三种训练会自动生成。']
-    : ['文本解析', '把一篇文章放进来，从细节里读懂它。', '单词核验、句库与搭配会在导入后自动整理。'];
+    : view === 'reader'
+      ? ['阅读器', '留一点安静，读一篇完整的英文。', '导入原文后，可直接双语阅读、播放句子音频，并点击单词查词。']
+      : ['文本解析', '把一篇文章放进来，从细节里读懂它。', '单词核验、句库与搭配会在导入后自动整理。'];
+  const eyebrow = view === 'tests' ? 'PRACTICE ROOM' : view === 'reader' ? 'READER' : 'TEXT LAB';
+  const emptyIcon = view === 'reader' ? 'reader' : 'book';
   return `
     <div class="page">
       <header class="page-head">
         <div>
-          <span class="eyebrow">${view === 'tests' ? 'PRACTICE ROOM' : 'TEXT LAB'}</span>
+          <span class="eyebrow">${eyebrow}</span>
           <h1>${escapeHTML(copy[0])}</h1>
           <p>${escapeHTML(copy[1])}</p>
         </div>
       </header>
       <div class="empty-panel">
-        ${icon('book')}
-        <strong>还没有可学习的文本</strong>
+        ${icon(emptyIcon)}
+        <strong>还没有可阅读的文本</strong>
         <span>${escapeHTML(copy[2])}</span>
         <button class="btn btn-primary" type="button" data-open-import>${icon('plus')}导入英文原文</button>
       </div>
     </div>
   `;
+}
+
+function getReaderStructure(text) {
+  if (!text) {
+    return { paragraphs: [], sentences: [] };
+  }
+  const rawHash = hashText(text.raw);
+  const cached = runtime.readerStructures.get(text.id);
+  if (cached && cached.rawHash === rawHash) {
+    return cached;
+  }
+  const blocks = String(text.raw || '')
+    .replace(/\r\n?/g, '\n')
+    .split(/\n{2,}/)
+    .map(block => block.trim())
+    .filter(Boolean);
+  const paragraphs = [];
+  const sentences = [];
+  let sentenceId = 0;
+  blocks.forEach((block, paragraphIndex) => {
+    const sentenceTexts = splitIntoSentences(block);
+    const paragraphSentences = (sentenceTexts.length ? sentenceTexts : [normalizeSpaces(block)])
+      .filter(Boolean)
+      .map(sentenceText => {
+        const sentence = {
+          id: sentenceId,
+          text: normalizeSpaces(sentenceText),
+          paragraphIndex,
+          key: hashText(normalizeSpaces(sentenceText))
+        };
+        sentenceId += 1;
+        sentences.push(sentence);
+        runtime.readerTranslationTextByKey.set(sentence.key, sentence.text);
+        return sentence;
+      });
+    if (paragraphSentences.length) {
+      paragraphs.push({
+        id: paragraphIndex,
+        sentences: paragraphSentences
+      });
+    }
+  });
+  const structure = { rawHash, paragraphs, sentences };
+  runtime.readerStructures.set(text.id, structure);
+  return structure;
+}
+
+function renderReaderWords(text) {
+  const wordPattern = /[A-Za-z]+(?:['’][A-Za-z]+)*(?:-[A-Za-z]+)*/g;
+  let html = '';
+  let lastIndex = 0;
+  let match = wordPattern.exec(text);
+  while (match) {
+    html += escapeHTML(text.slice(lastIndex, match.index));
+    const key = normalizeApostrophes(match[0]).toLowerCase();
+    html += `<button class="reader-word" type="button" data-reader-word="${encodeForAttribute(key)}" aria-label="查看 ${encodeForAttribute(match[0])} 的翻译">${escapeHTML(match[0])}</button>`;
+    lastIndex = wordPattern.lastIndex;
+    match = wordPattern.exec(text);
+  }
+  html += escapeHTML(text.slice(lastIndex));
+  return html;
+}
+
+function renderReaderSentence(sentence) {
+  const translation = state.sentenceTranslations[sentence.text];
+  return `
+    <div class="reader-sentence-block" data-reader-sentence-id="${sentence.id}">
+      <div class="reader-sentence-line">
+        <div class="reader-sentence-text">${renderReaderWords(sentence.text)}</div>
+        <button class="reader-sentence-audio" type="button" data-speak-sentence="${encodeForAttribute(sentence.text)}" title="播放本句" aria-label="播放本句">${icon('volume')}</button>
+      </div>
+      <div class="reader-sentence-translation ${translation ? 'is-ready' : 'is-loading'}" data-reader-translation-key="${sentence.key}">
+        ${translation ? escapeHTML(translation) : '<span class="reader-translation-pending">译文准备中…</span>'}
+      </div>
+    </div>
+  `;
+}
+
+function renderReaderParagraphs(text) {
+  const structure = getReaderStructure(text);
+  if (!structure.sentences.length) {
+    return '<p class="reader-empty-text">这篇文章暂时没有可读取的正文。</p>';
+  }
+  return structure.paragraphs.map(paragraph => `
+    <div class="reader-paragraph" data-paragraph-index="${paragraph.id}">
+      ${paragraph.sentences.map(renderReaderSentence).join('')}
+    </div>
+  `).join('');
+}
+
+function renderReaderView(text) {
+  const analysis = getTextAnalysis(text);
+  const structure = getReaderStructure(text);
+  const minutes = Math.max(1, Math.ceil(analysis.stats.words / 200));
+  return `
+    <div class="page reader-page">
+      <div class="reader-progress" aria-hidden="true"><span id="reader-progress-fill"></span></div>
+      <header class="reader-heading">
+        <div class="reader-heading-copy">
+          <span class="eyebrow">READER · 双语阅读</span>
+          <h1>${escapeHTML(text.title)}</h1>
+          <div class="reader-meta">
+            <span>${icon('file')}${escapeHTML(text.sourceLabel || '粘贴文本')}</span>
+            <span>${icon('clock')}${formatRelativeDate(text.createdAt)}</span>
+            <span>${icon('book')}${analysis.stats.words} 词</span>
+            <span>${icon('clock')}约 ${minutes} 分钟</span>
+          </div>
+        </div>
+        <div class="reader-tools">
+          <span class="reader-tip">${icon('search')}轻点单词查词 · 点喇叭听句子</span>
+          <button class="btn btn-soft btn-sm reader-bilingual-toggle ${state.readerTranslationsVisible ? 'is-on' : ''}" type="button" data-toggle-reader-translations aria-pressed="${state.readerTranslationsVisible}" title="切换双语 / 纯英文显示">
+            ${icon('languages')}<span data-reader-translation-label>${state.readerTranslationsVisible ? '双语显示' : '仅英文'}</span>
+          </button>
+          <div class="reader-font-tools" role="group" aria-label="正文字号">
+            <button type="button" data-reader-font="down" aria-label="缩小字号" ${state.readerFontSize <= 16 ? 'disabled' : ''}>A−</button>
+            <span id="reader-font-value">${state.readerFontSize}px</span>
+            <button type="button" data-reader-font="up" aria-label="放大字号" ${state.readerFontSize >= 24 ? 'disabled' : ''}>A+</button>
+          </div>
+          <button class="btn btn-soft btn-sm" type="button" data-go-analysis>${icon('layers')}文本解析</button>
+        </div>
+      </header>
+
+      <article class="reader-sheet reader-bilingual ${state.readerTranslationsVisible ? '' : 'is-translations-hidden'}">
+        <div class="reader-sheet-head">
+          <span>THE READING ROOM</span>
+          <span>${structure.sentences.length} 句 · <span data-reader-translation-status>${state.readerTranslationsVisible ? '译文自动加载' : '仅英文'}</span></span>
+        </div>
+        <div class="reader-body" id="reader-body" style="--reader-size:${state.readerFontSize}px">
+          ${renderReaderParagraphs(text)}
+        </div>
+        <footer class="reader-end">
+          ${icon('leaf')}
+          <span>Read slowly · 参考译文由 MyMemory 提供</span>
+        </footer>
+      </article>
+
+      <aside class="reader-word-panel" id="reader-word-panel" aria-label="选词翻译" hidden>
+        <button class="reader-panel-close" type="button" data-close-reader-panel aria-label="关闭释义面板">
+          ${icon('x')}
+        </button>
+        <div id="reader-word-content"></div>
+      </aside>
+    </div>
+  `;
+}
+
+function disconnectReaderTranslationObserver() {
+  if (runtime.readerTranslationObserver) {
+    runtime.readerTranslationObserver.disconnect();
+    runtime.readerTranslationObserver = null;
+  }
+}
+
+function setReaderTranslationSlotState(key, mode, content = '') {
+  $$('[data-reader-translation-key]')
+    .filter(element => element.dataset.readerTranslationKey === key)
+    .forEach(element => {
+      element.classList.toggle('is-loading', mode === 'loading');
+      element.classList.toggle('is-ready', mode === 'ready');
+      element.classList.toggle('is-error', mode === 'error');
+      if (mode === 'ready') {
+        element.textContent = content;
+        return;
+      }
+      if (mode === 'error') {
+        element.innerHTML = `<span>译文暂时不可用</span><button class="reader-translation-retry" type="button" data-reader-translation-retry="${key}">${icon('refresh')}重试</button>`;
+        return;
+      }
+      element.innerHTML = `<span class="reader-translation-pending">${spinnerIcon('icon spin-icon')}译文加载中…</span>`;
+    });
+}
+
+function enqueueReaderTranslation(key, text) {
+  const cached = state.sentenceTranslations[normalizeSpaces(text)];
+  if (cached) {
+    setReaderTranslationSlotState(key, 'ready', cached);
+    return;
+  }
+  if (runtime.readerTranslationInFlight.has(key)
+    || runtime.readerTranslationQueue.some(item => item.key === key)) {
+    return;
+  }
+  runtime.readerTranslationQueue.push({ key, text });
+  pumpReaderTranslationQueue();
+}
+
+function pumpReaderTranslationQueue() {
+  while (runtime.readerTranslationActive < 2 && runtime.readerTranslationQueue.length) {
+    const task = runtime.readerTranslationQueue.shift();
+    if (!task || state.sentenceTranslations[normalizeSpaces(task.text)]) {
+      if (task) {
+        setReaderTranslationSlotState(task.key, 'ready', state.sentenceTranslations[normalizeSpaces(task.text)]);
+      }
+      continue;
+    }
+    runtime.readerTranslationActive += 1;
+    runtime.readerTranslationInFlight.add(task.key);
+    setReaderTranslationSlotState(task.key, 'loading');
+    translateSentence(task.text)
+      .then(translation => {
+        setReaderTranslationSlotState(task.key, 'ready', translation);
+      })
+      .catch(() => {
+        setReaderTranslationSlotState(task.key, 'error');
+      })
+      .finally(() => {
+        runtime.readerTranslationActive -= 1;
+        runtime.readerTranslationInFlight.delete(task.key);
+        pumpReaderTranslationQueue();
+      });
+  }
+}
+
+function initReaderTranslations(text) {
+  disconnectReaderTranslationObserver();
+  if (!text || !state.readerTranslationsVisible) {
+    return;
+  }
+  const structure = getReaderStructure(text);
+  structure.sentences.forEach(sentence => {
+    runtime.readerTranslationTextByKey.set(sentence.key, sentence.text);
+  });
+  const slots = $$('.reader-sentence-translation.is-loading');
+  if (!slots.length) {
+    return;
+  }
+  if (!('IntersectionObserver' in window)) {
+    slots.forEach(slot => {
+      const key = slot.dataset.readerTranslationKey;
+      const sentenceText = runtime.readerTranslationTextByKey.get(key);
+      if (sentenceText) {
+        enqueueReaderTranslation(key, sentenceText);
+      }
+    });
+    return;
+  }
+  const observer = new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) {
+        return;
+      }
+      observer.unobserve(entry.target);
+      const key = entry.target.dataset.readerTranslationKey;
+      const sentenceText = runtime.readerTranslationTextByKey.get(key);
+      if (sentenceText) {
+        enqueueReaderTranslation(key, sentenceText);
+      }
+    });
+  }, { rootMargin: '240px 0px' });
+  slots.forEach(slot => observer.observe(slot));
+  runtime.readerTranslationObserver = observer;
+}
+
+function retryReaderTranslation(key) {
+  const sentenceText = runtime.readerTranslationTextByKey.get(key);
+  if (!sentenceText) {
+    return;
+  }
+  const cached = state.sentenceTranslations[normalizeSpaces(sentenceText)];
+  if (cached) {
+    setReaderTranslationSlotState(key, 'ready', cached);
+    return;
+  }
+  setReaderTranslationSlotState(key, 'loading');
+  enqueueReaderTranslation(key, sentenceText);
+}
+
+function toggleReaderTranslations() {
+  state.readerTranslationsVisible = !state.readerTranslationsVisible;
+  const sheet = $('.reader-bilingual');
+  const button = $('[data-toggle-reader-translations]');
+  const label = button?.querySelector('[data-reader-translation-label]');
+  if (sheet) {
+    sheet.classList.toggle('is-translations-hidden', !state.readerTranslationsVisible);
+  }
+  if (button) {
+    button.classList.toggle('is-on', state.readerTranslationsVisible);
+    button.setAttribute('aria-pressed', String(state.readerTranslationsVisible));
+  }
+  if (label) {
+    label.textContent = state.readerTranslationsVisible ? '双语显示' : '仅英文';
+  }
+  const status = $('[data-reader-translation-status]');
+  if (status) {
+    status.textContent = state.readerTranslationsVisible ? '译文自动加载' : '仅英文';
+  }
+  if (state.readerTranslationsVisible) {
+    initReaderTranslations(getActiveText());
+  } else {
+    disconnectReaderTranslationObserver();
+  }
+}
+
+function updateReaderProgress() {
+  const fill = $('#reader-progress-fill');
+  if (!fill || state.view !== 'reader') {
+    return;
+  }
+  const scrollable = document.documentElement.scrollHeight - window.innerHeight;
+  const progress = scrollable > 0 ? clamp((window.scrollY / scrollable) * 100, 0, 100) : 0;
+  fill.style.width = `${progress}%`;
+}
+
+function adjustReaderFont(direction) {
+  const change = direction === 'up' ? 1 : -1;
+  state.readerFontSize = clamp(state.readerFontSize + change, 16, 24);
+  const body = $('#reader-body');
+  const label = $('#reader-font-value');
+  if (body) {
+    body.style.setProperty('--reader-size', `${state.readerFontSize}px`);
+  }
+  if (label) {
+    label.textContent = `${state.readerFontSize}px`;
+  }
+  $$('[data-reader-font]').forEach(button => {
+    button.disabled = (button.dataset.readerFont === 'down' && state.readerFontSize <= 16)
+      || (button.dataset.readerFont === 'up' && state.readerFontSize >= 24);
+  });
+  updateReaderProgress();
+}
+
+function openReaderWord(word, sourceButton = null) {
+  if (!word) {
+    return;
+  }
+  const analysis = getActiveAnalysis();
+  if (!analysis?.wordMap.has(word)) {
+    return;
+  }
+  if (!state.dictionary[word]) {
+    enqueueLookup(word, 'zh');
+    enqueueLookup(word, 'dict');
+  }
+  state.readerSelectedWord = word;
+  $$('.reader-word.is-reading').forEach(button => button.classList.remove('is-reading'));
+  const selectedButton = sourceButton || $$('.reader-word').find(button => button.dataset.readerWord === word);
+  selectedButton?.classList.add('is-reading');
+  const panel = $('#reader-word-panel');
+  const content = $('#reader-word-content');
+  if (!panel || !content) {
+    return;
+  }
+  content.innerHTML = renderReaderWordContent(word);
+  runtime.readerPanelSignature = getReaderPanelSignature(word);
+  panel.hidden = false;
+  window.requestAnimationFrame(() => panel.classList.add('is-open'));
+}
+
+function closeReaderWordPanel() {
+  const panel = $('#reader-word-panel');
+  if (panel) {
+    panel.classList.remove('is-open');
+    panel.hidden = true;
+  }
+  state.readerSelectedWord = null;
+  runtime.readerPanelSignature = '';
+  $$('.reader-word.is-reading').forEach(button => button.classList.remove('is-reading'));
+}
+
+function getReaderPanelSignature(word) {
+  const entry = state.dictionary[word] || {};
+  return JSON.stringify({
+    status: entry.status,
+    zhStatus: entry.zhStatus,
+    dictStatus: entry.dictStatus,
+    zh: entry.zh,
+    zhSource: entry.zhSource,
+    phonetic: entry.phonetic,
+    sourceChecks: entry.sourceChecks,
+    meanings: (entry.meanings || []).map(meaning => ({
+      pos: meaning.pos,
+      definition: meaning.definitions?.[0]?.definition || ''
+    }))
+  });
+}
+
+function updateReaderWordPanel() {
+  if (state.view !== 'reader' || !state.readerSelectedWord) {
+    return;
+  }
+  const content = $('#reader-word-content');
+  const panel = $('#reader-word-panel');
+  if (!content || !panel || panel.hidden) {
+    return;
+  }
+  const signature = getReaderPanelSignature(state.readerSelectedWord);
+  if (signature === runtime.readerPanelSignature) {
+    return;
+  }
+  runtime.readerPanelSignature = signature;
+  const panelScroll = panel.scrollTop;
+  content.innerHTML = renderReaderWordContent(state.readerSelectedWord);
+  panel.scrollTop = panelScroll;
+}
+
+function renderReaderWordContent(word) {
+  const analysis = getActiveAnalysis();
+  const wordEntry = analysis?.wordMap.get(word);
+  const dictionaryEntry = state.dictionary[word];
+  const display = wordEntry?.display || word;
+  const statusInfo = getDictionaryStatusInfo(wordEntry || { word });
+  const loading = !dictionaryEntry || !dictionaryEntry.status;
+  const gloss = loading
+    ? '正在通过多个词典来源查询…'
+    : statusInfo.key === 'ok' && dictionaryEntry?.zh
+      ? normalizeSpaces(dictionaryEntry.zh)
+      : getDictionaryGlossDisplay(wordEntry);
+  const phonetic = dictionaryEntry?.phonetic || '点击朗读';
+  const pos = dictionaryEntry?.meanings?.[0]?.pos || '';
+  const sourceRows = dictionaryEntry ? getDictionarySourceRows(dictionaryEntry, word) : [];
+  const confirmation = dictionaryEntry ? getConfirmationText(dictionaryEntry) : '';
+  const verifiedSourceCount = getVerifiedSourceKeys(dictionaryEntry).length;
+  const context = wordEntry ? getFirstContext(analysis, word) : '';
+  const definitions = dictionaryEntry?.meanings
+    ? dictionaryEntry.meanings.flatMap(meaning => meaning.definitions.slice(0, 1).map(definition => ({
+        pos: meaning.pos,
+        definition: definition.definition
+      }))).slice(0, 2)
+    : [];
+  const suggestions = dictionaryEntry?.status === 'missing'
+    ? getSimilarWords(word, 3, analysis.words.map(item => item.word))
+    : [];
+  const hasSourceError = AUTHORITATIVE_LOOKUP_SOURCES.some(source => getSourceCheck(dictionaryEntry, source) === 'error');
+  const canRetryWord = statusInfo.key === 'missing'
+    || statusInfo.key === 'error'
+    || (statusInfo.key === 'ok' && !dictionaryEntry?.zh)
+    || (statusInfo.key === 'ok' && hasSourceError);
+  const retryWordLabel = statusInfo.key === 'ok'
+    ? !dictionaryEntry?.zh ? '补充中文释义' : '补查异常来源'
+    : '换源复查';
+  const statusIcon = statusInfo.icon === 'loader'
+    ? spinnerIcon('icon spin-icon')
+    : icon(statusInfo.icon);
+  return `
+    <div class="reader-panel-kicker">WORD LOOKUP · 选词翻译</div>
+    <div class="reader-panel-title-row">
+      <h2>${escapeHTML(display)}</h2>
+      ${pos ? `<span class="word-pos">${escapeHTML(pos)}</span>` : ''}
+    </div>
+    <div class="reader-panel-phonetic">
+      <span>${escapeHTML(phonetic)}</span>
+      <button class="audio-button" type="button" data-play-word="${encodeForAttribute(word)}" aria-label="朗读 ${encodeForAttribute(word)}">${icon('volume')}</button>
+    </div>
+    <div class="reader-panel-status-row">
+      <span class="word-status ${statusInfo.key}">${statusIcon}${statusInfo.label}</span>
+      ${verifiedSourceCount ? `<span class="reader-panel-source-count">${verifiedSourceCount} 个来源确认</span>` : ''}
+    </div>
+    <div class="reader-panel-gloss ${loading || statusInfo.key !== 'ok' ? 'is-muted' : ''}">${escapeHTML(gloss)}</div>
+    ${sourceRows.length ? `
+      <div class="reader-source-tags">
+        ${sourceRows.map(row => `<span class="reader-source-tag ${row.status}">${escapeHTML(row.label)} · ${escapeHTML(row.statusText)}</span>`).join('')}
+      </div>
+    ` : ''}
+    ${confirmation ? `<p class="reader-panel-confirmation">${escapeHTML(confirmation)}</p>` : ''}
+    ${definitions.length ? `
+      <div class="reader-panel-definitions">
+        ${definitions.map(item => `<p><span>${escapeHTML(item.pos)}</span>${escapeHTML(item.definition)}</p>`).join('')}
+      </div>
+    ` : ''}
+    ${suggestions.length ? `<p class="reader-panel-suggestions">是否想查：${suggestions.map(item => `<b>${escapeHTML(item)}</b>`).join('、')}</p>` : ''}
+    ${context ? `
+      <div class="reader-panel-context-block">
+        <button class="reader-context-audio" type="button" data-speak-sentence="${encodeForAttribute(context)}">${icon('volume')}听语境原句</button>
+        <div class="reader-panel-context">${highlightWord(context, word)}</div>
+      </div>
+    ` : ''}
+    ${renderExternalLookupLinks(word, statusInfo.key !== 'ok' || hasSourceError)}
+    <div class="reader-panel-actions">
+      <button class="btn btn-primary btn-sm" type="button" data-open-reader-word-full="${encodeForAttribute(word)}">查看完整词条${icon('arrow')}</button>
+      ${canRetryWord ? `
+        <button class="btn btn-ghost btn-sm" type="button" data-retry-word="${encodeForAttribute(word)}">${icon('refresh')}${retryWordLabel}</button>
+      ` : ''}
+    </div>
+  `;
+}
+
+function openReaderFullEntry(word) {
+  closeReaderWordPanel();
+  state.analysisTab = 'words';
+  state.ui.wordQuery = word;
+  state.ui.wordFilter = 'all';
+  state.ui.wordLimit = 60;
+  state.ui.openWords.add(word);
+  handleNav('analysis');
 }
 
 function getModeProgressInfo(type) {
@@ -2458,6 +3050,7 @@ function renderDashboard(text) {
               进入训练场
               ${icon('arrow')}
             </button>
+            <button class="btn btn-outline-light" type="button" data-go-reader>${icon('reader')}阅读原文</button>
             <button class="btn btn-outline-light" type="button" data-go-analysis>查看文本解析</button>
           </div>
           <div class="hero-lookup">
@@ -2588,6 +3181,7 @@ function renderAnalysisView(text) {
           <p>把文章拆成可复习的单元：核验词义，保留语境，拾起那些值得留意的搭配。</p>
         </div>
         <div class="page-head-actions">
+          <button class="btn btn-soft" type="button" data-go-reader>${icon('reader')}阅读原文</button>
           <button class="btn btn-primary" type="button" data-go-tests>去训练${icon('arrow')}</button>
         </div>
       </header>
@@ -2758,6 +3352,14 @@ function renderWordCard(entry, analysis) {
   const sourceRows = getDictionarySourceRows(dictionaryEntry, entry.word);
   const confirmationText = getConfirmationText(dictionaryEntry);
   const zhSourceLabel = getZhSourceLabel(dictionaryEntry?.zhSource);
+  const hasSourceError = AUTHORITATIVE_LOOKUP_SOURCES.some(source => getSourceCheck(dictionaryEntry, source) === 'error');
+  const canRetryWord = statusInfo.key === 'missing'
+    || statusInfo.key === 'error'
+    || (statusInfo.key === 'ok' && !dictionaryEntry?.zh)
+    || (statusInfo.key === 'ok' && hasSourceError);
+  const retryWordLabel = statusInfo.key === 'ok'
+    ? !dictionaryEntry?.zh ? '补充中文释义' : '补查异常来源'
+    : '换源复查';
 
   return `
     <details class="word-card" data-word="${encodeForAttribute(entry.word)}" ${isOpen ? 'open' : ''}>
@@ -2818,9 +3420,11 @@ function renderWordCard(entry, analysis) {
           </div>
         ` : ''}
 
+        ${renderExternalLookupLinks(entry.word, statusInfo.key !== 'ok' || hasSourceError)}
+
         <div class="word-detail-actions">
-          ${statusInfo.key === 'missing' || statusInfo.key === 'error' || (statusInfo.key === 'ok' && !dictionaryEntry?.zh) ? `
-            <button class="detail-link" type="button" data-retry-word="${encodeForAttribute(entry.word)}">${icon('refresh')}${statusInfo.key === 'ok' ? '补充中文释义' : '换源复查'}</button>
+          ${canRetryWord ? `
+            <button class="detail-link" type="button" data-retry-word="${encodeForAttribute(entry.word)}">${icon('refresh')}${retryWordLabel}</button>
           ` : ''}
         </div>
       </div>
@@ -3847,6 +4451,7 @@ function showClearConfirmation(scope) {
 }
 
 function clearLearningHistory() {
+  stopSpeech();
   state.results = {};
   state.sessions = {};
   state.sentenceTranslations = {};
@@ -3856,6 +4461,7 @@ function clearLearningHistory() {
     localStorage.removeItem(STORAGE_KEYS.results);
     localStorage.removeItem(STORAGE_KEYS.sessions);
     localStorage.removeItem(STORAGE_KEYS.sentenceCache);
+    localStorage.removeItem('istudy.readerTraining.v1');
   } catch (error) {
     return;
   }
@@ -3866,6 +4472,7 @@ function clearLearningHistory() {
 }
 
 function clearAllLocalData() {
+  stopSpeech();
   runtime.suppressPersistence = true;
   clearTimeout(runtime.dictionarySaveTimer);
   clearTimeout(runtime.sessionSaveTimer);
@@ -4214,11 +4821,15 @@ function setAnalysisTab(tab) {
 }
 
 function handleNav(view) {
-  if (!['dashboard', 'analysis', 'tests'].includes(view)) {
+  if (!['dashboard', 'reader', 'analysis', 'tests'].includes(view)) {
     return;
   }
+  stopSpeech();
   if (getActiveSession()) {
     saveSessions();
+  }
+  if (state.readerSelectedWord) {
+    closeReaderWordPanel();
   }
   state.view = view;
   if (view !== 'session') {
@@ -4268,6 +4879,11 @@ function deleteText(textId) {
 }
 
 function initialize() {
+  try {
+    localStorage.removeItem('istudy.readerTraining.v1');
+  } catch (error) {
+    void error;
+  }
   renderImportSampleChips();
   bindEvents();
   renderApp();
@@ -4318,6 +4934,48 @@ function bindEvents() {
     const confirmClear = event.target.closest('[data-confirm-clear]');
     if (confirmClear) {
       performClearScope(confirmClear.dataset.confirmClear);
+      return;
+    }
+
+    const readerTranslationToggle = event.target.closest('[data-toggle-reader-translations]');
+    if (readerTranslationToggle) {
+      toggleReaderTranslations();
+      return;
+    }
+
+    const readerTranslationRetry = event.target.closest('[data-reader-translation-retry]');
+    if (readerTranslationRetry) {
+      retryReaderTranslation(readerTranslationRetry.dataset.readerTranslationRetry);
+      return;
+    }
+
+    const readerWord = event.target.closest('[data-reader-word]');
+    if (readerWord) {
+      openReaderWord(readerWord.dataset.readerWord, readerWord);
+      return;
+    }
+
+    const closeReaderPanel = event.target.closest('[data-close-reader-panel]');
+    if (closeReaderPanel) {
+      closeReaderWordPanel();
+      return;
+    }
+
+    const readerFont = event.target.closest('[data-reader-font]');
+    if (readerFont && !readerFont.disabled) {
+      adjustReaderFont(readerFont.dataset.readerFont);
+      return;
+    }
+
+    const openReaderFull = event.target.closest('[data-open-reader-word-full]');
+    if (openReaderFull) {
+      openReaderFullEntry(openReaderFull.dataset.openReaderWordFull);
+      return;
+    }
+
+    const goReader = event.target.closest('[data-go-reader]');
+    if (goReader) {
+      handleNav('reader');
       return;
     }
 
@@ -4590,8 +5248,15 @@ function bindEvents() {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) {
       return;
     }
+    if ($('#import-modal')?.open || $('#clear-modal')?.open) {
+      return;
+    }
     if (event.key === 'Escape' && document.body.classList.contains('sidebar-open')) {
       closeSidebar();
+      return;
+    }
+    if (event.key === 'Escape' && state.view === 'reader' && state.readerSelectedWord) {
+      closeReaderWordPanel();
       return;
     }
     if (event.target.matches('input, textarea, select, [contenteditable="true"]')) {
@@ -4637,6 +5302,29 @@ function bindEvents() {
       }
     });
   });
+
+  document.addEventListener('click', event => {
+    if (state.view !== 'reader' || !state.readerSelectedWord) {
+      return;
+    }
+    if (event.target.closest('#reader-word-panel, [data-reader-word], [data-reader-font], [data-toggle-reader-translations]')) {
+      return;
+    }
+    closeReaderWordPanel();
+  });
+
+  let readerScrollFrame = null;
+  const scheduleReaderProgress = () => {
+    if (readerScrollFrame !== null) {
+      return;
+    }
+    readerScrollFrame = window.requestAnimationFrame(() => {
+      readerScrollFrame = null;
+      updateReaderProgress();
+    });
+  };
+  window.addEventListener('scroll', scheduleReaderProgress, { passive: true });
+  window.addEventListener('resize', scheduleReaderProgress);
 
   const dropZone = $('#drop-zone');
   if (dropZone) {
